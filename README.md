@@ -14,6 +14,8 @@ Menu content is evaluated in a detached SwiftUI hosting view.
 - iOS 18.4 or later
 - Swift 6.4 or later
 
+In Xcode, add [UIHostingMenu](https://github.com/lynns-lab/UIHostingMenu) as a Swift package dependency and link the `UIHostingMenu` product to your app target.
+
 ## Usage
 
 ```swift

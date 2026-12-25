@@ -85,6 +85,7 @@ jobs:
             -destination "$DESTINATION" \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             -enableCodeCoverage NO \
+            ARCHS=arm64 \
             | tee "$RUNNER_TEMP/build.log"
       - name: Run package tests
         run: |

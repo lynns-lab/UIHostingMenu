@@ -65,6 +65,13 @@ public enum UIHostingMenuRuntime {
         guard let preparationResult else { throw UIHostingMenuError.notPrepared }
         return try preparationResult.get()
     }
+
+#if DEBUG
+    // Observe initialization's task without starting preparation from the test.
+    fileprivate static func waitForExistingPreparation() async {
+        await preparationTask?.value
+    }
+#endif
 }
 
 /// Builds UIKit menus from SwiftUI menu content.
@@ -650,6 +657,10 @@ private enum _UIHostingMenuPresenterIntrospection {
 @MainActor
 enum _UIHostingMenuLiveTesting {
     static var makeMenuOverride: (() throws -> UIMenu)?
+
+    static func waitForRuntimePreparation() async {
+        await UIHostingMenuRuntime.waitForExistingPreparation()
+    }
 
     static func setForceMenuBuildFailure(_ forced: Bool) {
         makeMenuOverride = forced ? { throw UIHostingMenuError.menuBuildFailed } : nil

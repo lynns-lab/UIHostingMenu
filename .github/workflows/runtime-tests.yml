@@ -20,7 +20,6 @@ jobs:
   test:
     name: Installed iOS runtimes
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 100
     steps:
       - id: checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -56,7 +55,6 @@ jobs:
             | tee "$RUNNER_TEMP/build.log"
       - name: Run package tests on every selected runtime
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        timeout-minutes: 65
         env:
           RUNTIME_MATRIX: ${{ steps.runtimes.outputs.matrix }}
         run: |

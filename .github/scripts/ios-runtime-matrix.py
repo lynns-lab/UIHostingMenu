@@ -2,8 +2,11 @@
 """Discover installed iOS runtimes and run prebuilt tests on compatible Simulators."""
 
 import argparse
+import codecs
 import json
 import os
+import selectors
+import signal
 import subprocess
 import time
 import traceback
@@ -71,20 +74,58 @@ def resolve_device(runtime_id, *, deadline=None):
 
 
 def run_logged(command, log_path, *, deadline=None):
-    output = b""
+    timeout = remaining_time(deadline)
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    output = None
+    log_errors = []
     try:
-        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                timeout=remaining_time(deadline), check=True)
-        output = result.stdout
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-        output = error.output or b""
+        try:
+            output = log_path.open("wb")
+        except OSError as error:
+            log_errors.append(error)
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = remaining_time(deadline)
+                if remaining == 0 or not selector.select(remaining):
+                    raise subprocess.TimeoutExpired(command, timeout)
+                chunk = os.read(process.stdout.fileno(), 65_536)
+                if not chunk:
+                    break
+                if output is not None:
+                    try:
+                        output.write(chunk)
+                        output.flush()
+                    except OSError as error:
+                        log_errors.append(error)
+                        try:
+                            output.close()
+                        except OSError as close_error:
+                            log_errors.append(close_error)
+                        output = None
+                print(decoder.decode(chunk), end="", flush=True)
+        status = process.wait(timeout=remaining_time(deadline))
+    except BaseException:
+        if process.returncode is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        process.wait()
         raise
     finally:
-        print(output.decode("utf-8", errors="replace"), end="", flush=True)
-        try:
-            log_path.write_bytes(output)
-        except OSError as error:
+        process.stdout.close()
+        if output is not None:
+            try:
+                output.close()
+            except OSError as error:
+                log_errors.append(error)
+        print(decoder.decode(b"", final=True), end="", flush=True)
+        for error in log_errors:
             print(f"::warning::Could not save {log_path}: {error}; command output is in the job log.", flush=True)
+    if status:
+        raise subprocess.CalledProcessError(status, command)
 
 
 def record_failure(context, error, log_path):

@@ -5,6 +5,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from contextlib import redirect_stdout
@@ -205,11 +207,11 @@ class RuntimeExecutionTests(unittest.TestCase):
             self.assertEqual(output.getvalue(), log.read_text())
 
     def test_cleanup_runs_even_when_the_diagnostic_file_cannot_be_written(self):
-        command = ["xcrun", "simctl", "delete", "device"]
+        command = [sys.executable, "-c", "print('Deleted')"]
         output = io.StringIO()
         with redirect_stdout(output), \
-                patch.object(matrix.subprocess, "run", return_value=subprocess.CompletedProcess(command, 0, b"Deleted\n")) as run, \
-                patch.object(Path, "write_bytes", side_effect=OSError("No space left on device")):
+                patch.object(matrix.subprocess, "Popen", wraps=subprocess.Popen) as run, \
+                patch.object(Path, "open", side_effect=OSError("No space left on device")):
             matrix.run_logged(command, Path("delete.log"))
         run.assert_called_once()
         self.assertEqual(run.call_args.args[0], command)
@@ -229,13 +231,73 @@ class RuntimeExecutionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "command.log"
             output = io.StringIO()
-            timeout = subprocess.TimeoutExpired(["xcodebuild"], 1200, output=b"\xe3")
-            with redirect_stdout(output), patch.object(matrix.subprocess, "run", side_effect=timeout), \
+            read = os.read
+            received_output = False
+
+            def receive(fd, size):
+                nonlocal received_output
+                data = read(fd, size)
+                if data == b"\xe3":
+                    received_output = True
+                return data
+
+            command = [sys.executable, "-c", "import os, signal; os.write(1, bytes([227])); signal.pause()"]
+            with redirect_stdout(output), patch.object(matrix.os, "read", side_effect=receive), \
+                    patch.object(matrix, "remaining_time", side_effect=lambda _: 0 if received_output else 60), \
                     self.assertRaises(subprocess.TimeoutExpired) as failure:
-                matrix.run_logged(["xcodebuild"], log)
-            self.assertIs(failure.exception, timeout)
+                matrix.run_logged(command, log, deadline=60)
+            self.assertEqual(failure.exception.timeout, 60)
             self.assertEqual(log.read_bytes(), b"\xe3")
             self.assertEqual(output.getvalue(), "\ufffd")
+
+    def test_output_is_visible_and_saved_before_the_command_finishes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "command.log"
+            visible = threading.Event()
+            processes = []
+            failures = []
+            launch = subprocess.Popen
+
+            class LiveOutput(io.StringIO):
+                def write(self, text):
+                    count = super().write(text)
+                    if "ready" in text:
+                        visible.set()
+                    return count
+
+            def start(command, **kwargs):
+                process = launch(command, **kwargs)
+                processes.append(process)
+                return process
+
+            def execute():
+                try:
+                    matrix.run_logged([
+                        sys.executable, "-c", "import os, signal; os.write(1, b'ready\\n'); signal.pause()"
+                    ], log, deadline=time.monotonic() + 30)
+                except Exception as error:
+                    failures.append(error)
+
+            with redirect_stdout(LiveOutput()), patch.object(matrix.subprocess, "Popen", side_effect=start):
+                worker = threading.Thread(target=execute, daemon=True)
+                worker.start()
+                try:
+                    streamed = visible.wait(5)
+                    running = bool(processes) and processes[0].poll() is None
+                    saved = log.read_bytes() if streamed else b""
+                finally:
+                    if processes and processes[0].poll() is None:
+                        processes[0].terminate()
+                    worker.join(10)
+                    if worker.is_alive() and processes:
+                        processes[0].kill()
+                        worker.join(5)
+            self.assertFalse(worker.is_alive())
+            self.assertTrue(streamed)
+            self.assertTrue(running)
+            self.assertIn(b"ready", saved)
+            self.assertEqual(len(failures), 1)
+            self.assertIsInstance(failures[0], subprocess.CalledProcessError)
 
 
 if __name__ == "__main__":

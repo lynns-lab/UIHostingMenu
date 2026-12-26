@@ -47,7 +47,11 @@ def remaining_time(deadline):
 
 
 def simctl(*arguments, deadline=None):
-    return subprocess.check_output(["xcrun", "simctl", *arguments], text=True, timeout=remaining_time(deadline))
+    command = ["xcrun", "simctl", *arguments]
+    if arguments[:1] == ("create",) and os.environ.get("XCODE_RUNNER_SIMULATOR_TEMPLATES"):
+        command = ["/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner",
+                   "pool", "create-simulator", *arguments[1:]]
+    return subprocess.check_output(command, text=True, timeout=remaining_time(deadline))
 
 
 def append_environment(values):

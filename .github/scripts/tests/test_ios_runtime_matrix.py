@@ -74,6 +74,22 @@ class RuntimeMatrixTests(unittest.TestCase):
         self.assertEqual(key, "matrix")
         self.assertEqual(json.loads(value), matrix.test_matrix(installed))
 
+    def test_simulator_creation_uses_runner_templates_only_when_offered(self):
+        for templates in (None, "", "/prepared/templates.json"):
+            with self.subTest(templates=templates), patch.dict(os.environ):
+                if templates is None:
+                    os.environ.pop("XCODE_RUNNER_SIMULATOR_TEMPLATES", None)
+                else:
+                    os.environ["XCODE_RUNNER_SIMULATOR_TEMPLATES"] = templates
+                with patch.object(matrix, "remaining_time", return_value=12), \
+                        patch.object(matrix.subprocess, "check_output", return_value="fresh-udid\n") as run:
+                    self.assertEqual(matrix.simctl("create", "CI", "exact-phone", "exact-runtime", deadline=42),
+                                     "fresh-udid\n")
+                prefix = (["/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner", "pool", "create-simulator"]
+                          if templates else ["xcrun", "simctl", "create"])
+                run.assert_called_once_with(prefix + ["CI", "exact-phone", "exact-runtime"],
+                                            text=True, timeout=12)
+
     def test_resolution_creates_a_phone_for_the_exact_runtime(self):
         installed = runtime("18.4.1", identifier="com.apple.CoreSimulator.SimRuntime.iOS-18-4")
         installed["supportedDeviceTypes"] = [

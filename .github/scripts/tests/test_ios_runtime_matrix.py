@@ -115,13 +115,17 @@ class RuntimeExecutionTests(unittest.TestCase):
                     "SIMULATOR_UDID": runtime_id, "RESOLVED_IOS_VERSION": runtime_id}
 
         with tempfile.TemporaryDirectory() as directory:
+            derived_data = Path(directory) / "shared-products"
+            products = derived_data / "Build" / "Products"
+            products.mkdir(parents=True)
+            (products / "HostedTests.xctestrun").write_text("{}")
             artifacts = Path(directory) / "artifacts"
             summary = Path(directory) / "summary"
             output = io.StringIO()
             with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}), redirect_stdout(output), \
                     patch.object(matrix, "resolve_device", side_effect=resolve or device), \
                     patch.object(matrix, "run_logged", side_effect=command) as commands:
-                status = matrix.run_runtimes(selected, "Menu.xcworkspace", "HostedTests", "shared-products", artifacts)
+                status = matrix.run_runtimes(selected, derived_data, artifacts)
             results = json.loads((artifacts / "results.json").read_text())
             logs = {str(path.relative_to(artifacts)): path.read_text() for path in artifacts.rglob("*.log")}
             return status, results, [call.args[0] for call in commands.call_args_list], output.getvalue(), summary.read_text(), logs
@@ -134,7 +138,10 @@ class RuntimeExecutionTests(unittest.TestCase):
         tests = [command for command in commands if command[0] == "xcodebuild"]
         self.assertEqual(len(tests), 3)
         self.assertTrue(all(command[1] == "test-without-building" for command in tests))
-        self.assertTrue(all(command[command.index("-derivedDataPath") + 1] == "shared-products" for command in tests))
+        manifests = {command[command.index("-xctestrun") + 1] for command in tests}
+        self.assertEqual(len(manifests), 1)
+        self.assertTrue(next(iter(manifests)).endswith("shared-products/Build/Products/HostedTests.xctestrun"))
+        self.assertTrue(all("-workspace" not in command and "-scheme" not in command for command in tests))
         for version in ("18.6", "26.5", "27.3"):
             self.assertIn(["xcrun", "simctl", "delete", version], commands)
             self.assertIn(f"| {version} | passed | passed |", summary)

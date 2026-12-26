@@ -90,16 +90,9 @@ struct UIHostingMenuTestsSuite {
     @Test("Initialization prepares later synchronous requests automatically")
     func automaticallyPreparesLaterRequests() async throws {
         let hostingMenu = UIHostingMenu(rootView: Button("Automatic") {})
-        for _ in 0..<1000 {
-            do {
-                let menu = try hostingMenu.menu()
-                #expect(await _UIHostingMenuLiveTesting.menuTitles(from: menu) == ["Automatic"])
-                return
-            } catch UIHostingMenuError.notPrepared {
-                try await Task.sleep(for: .milliseconds(10))
-            }
-        }
-        Issue.record("Automatic menu preparation did not complete")
+        await _UIHostingMenuLiveTesting.waitForRuntimePreparation()
+        let menu = try hostingMenu.menu()
+        #expect(await _UIHostingMenuLiveTesting.menuTitles(from: menu) == ["Automatic"])
     }
 
     @Test("Cancelling a preparation waiter does not cancel shared preparation")
@@ -118,10 +111,12 @@ struct UIHostingMenuTestsSuite {
 
     @Test("Releasing the last shell releases the prepared host and observed model")
     func releasingShellReleasesPreparedHost() async throws {
+        let changes = _MenuUpdateSignal()
         weak var observedModel: _CounterModel?
         var shell: UIMenu?
         let interaction = UIContextMenuInteraction(delegate: _PassiveContextMenuDelegate())
         _UIHostingMenuLiveTesting.setVisibleMenuSimulation(updateVisibleMenu: { _, block in
+            defer { changes.send() }
             _ = block(UIMenu(children: []))
             return true
         })
@@ -131,6 +126,7 @@ struct UIHostingMenuTestsSuite {
         }
         do {
             let model = _CounterModel()
+            model.onDeinit = { changes.send() }
             observedModel = model
             let hostingMenu = UIHostingMenu(rootView: _CounterMenuView(model: model))
             try await hostingMenu.prepare()
@@ -140,7 +136,7 @@ struct UIHostingMenuTestsSuite {
         }
         #expect(observedModel != nil)
         shell = nil
-        #expect(await _waitUntil { observedModel == nil })
+        #expect(try await changes.wait { observedModel == nil })
     }
 
     @Test("Fresh hidden host materializes a menu without run loop pumping or presenter interaction")
@@ -322,14 +318,13 @@ struct UIHostingMenuTestsSuite {
         #expect(await _UIHostingMenuLiveTesting.menuTitles(from: shell) == ["Increment 0"])
 
         model.value = 1
-        for _ in 0..<5 {
-            await Task.yield()
-        }
+        interaction.updateVisibleMenu { $0 }
         #expect(updatedTitles.isEmpty)
     }
 
     @Test("External Observable mutation refreshes the visible menu without manual invalidation")
     func externalObservableMutationRefreshesVisibleMenuWithoutManualInvalidation() async throws {
+        let changes = _MenuUpdateSignal()
         let model = _CounterModel()
         let hostingMenu = UIHostingMenu(rootView: _CounterMenuView(model: model))
         try await hostingMenu.prepare()
@@ -340,6 +335,7 @@ struct UIHostingMenuTestsSuite {
         _UIHostingMenuLiveTesting.setActiveInteraction(interaction)
         _UIHostingMenuLiveTesting.setVisibleMenuSimulation(
             updateVisibleMenu: { _, block in
+                defer { changes.send() }
                 let updated = block(UIMenu(children: []))
                 updatedTitles.append(updated.children.compactMap { ($0 as? UIAction)?.title })
                 return true
@@ -357,7 +353,7 @@ struct UIHostingMenuTestsSuite {
 
         model.value = 4
 
-        let didUpdate = await _waitUntil {
+        let didUpdate = try await changes.wait {
             updatedTitles.contains(["Increment 4"])
         }
         #expect(didUpdate)
@@ -365,6 +361,7 @@ struct UIHostingMenuTestsSuite {
 
     @Test("Sequential visible UIHostingMenu sessions do not leak updates")
     func sequentialVisibleSessionsDoNotLeakUpdates() async throws {
+        let changes = _MenuUpdateSignal()
         let firstModel = _CounterModel()
         let secondModel = _CounterModel()
         let firstMenu = UIHostingMenu(rootView: _CounterMenuView(model: firstModel))
@@ -379,6 +376,7 @@ struct UIHostingMenuTestsSuite {
 
         _UIHostingMenuLiveTesting.setVisibleMenuSimulation(
             updateVisibleMenu: { interaction, block in
+                defer { changes.send() }
                 let updated = block(UIMenu(children: []))
                 let titles = updated.children.compactMap { ($0 as? UIAction)?.title }
                 updatedTitles[ObjectIdentifier(interaction), default: []].append(titles)
@@ -397,7 +395,7 @@ struct UIHostingMenuTestsSuite {
         updatedTitles.removeAll()
 
         firstModel.value = 1
-        #expect(await _waitUntil {
+        #expect(try await changes.wait {
             updatedTitles[ObjectIdentifier(firstInteraction)]?.contains(["Increment 1"]) == true
         })
         #expect(updatedTitles[ObjectIdentifier(secondInteraction)] == nil)
@@ -406,9 +404,7 @@ struct UIHostingMenuTestsSuite {
         updatedTitles.removeAll()
 
         firstModel.value = 2
-        for _ in 0..<5 {
-            await Task.yield()
-        }
+        firstInteraction.updateVisibleMenu { $0 }
         #expect(updatedTitles.isEmpty)
 
         _UIHostingMenuLiveTesting.setActiveInteraction(secondInteraction)
@@ -416,7 +412,7 @@ struct UIHostingMenuTestsSuite {
         updatedTitles.removeAll()
 
         secondModel.value = 2
-        #expect(await _waitUntil {
+        #expect(try await changes.wait {
             updatedTitles[ObjectIdentifier(secondInteraction)]?.contains(["Increment 2"]) == true
         })
         #expect(updatedTitles[ObjectIdentifier(firstInteraction)] == nil)
@@ -424,6 +420,7 @@ struct UIHostingMenuTestsSuite {
 
     @Test("An unrelated presentation does not adopt an active hosted session")
     func unrelatedPresentationDoesNotAdoptHostedSession() async throws {
+        let changes = _MenuUpdateSignal()
         let model = _CounterModel()
         let hostingMenu = UIHostingMenu(rootView: _CounterMenuView(model: model))
         try await hostingMenu.prepare()
@@ -431,6 +428,7 @@ struct UIHostingMenuTestsSuite {
         let ordinaryInteraction = UIContextMenuInteraction(delegate: _PassiveContextMenuDelegate())
         var updates: [ObjectIdentifier: [String]] = [:]
         _UIHostingMenuLiveTesting.setVisibleMenuSimulation(updateVisibleMenu: { interaction, block in
+            defer { changes.send() }
             let menu = block(UIMenu(children: []))
             updates[ObjectIdentifier(interaction)] = menu.children.compactMap { ($0 as? UIAction)?.title }
             return true
@@ -444,12 +442,13 @@ struct UIHostingMenuTestsSuite {
         #expect(await _UIHostingMenuLiveTesting.menuTitles(from: shell) == ["Increment 0"])
         _UIHostingMenuLiveTesting.setActiveInteraction(ordinaryInteraction)
         model.value = 1
-        #expect(await _waitUntil { updates[ObjectIdentifier(hostedInteraction)] == ["Increment 1"] })
+        #expect(try await changes.wait { updates[ObjectIdentifier(hostedInteraction)] == ["Increment 1"] })
         #expect(updates[ObjectIdentifier(ordinaryInteraction)] == nil)
     }
 
     @Test("Resolving a shell outside a presentation does not attach it to the next unrelated menu")
     func unpresentedShellDoesNotAdoptNextPresenter() async throws {
+        let changes = _MenuUpdateSignal()
         let model = _CounterModel()
         let hostingMenu = UIHostingMenu(rootView: _CounterMenuView(model: model))
         try await hostingMenu.prepare()
@@ -458,6 +457,7 @@ struct UIHostingMenuTestsSuite {
         var updates: [ObjectIdentifier: [String]] = [:]
         _UIHostingMenuLiveTesting.setActiveInteraction(nil)
         _UIHostingMenuLiveTesting.setVisibleMenuSimulation(updateVisibleMenu: { interaction, block in
+            defer { changes.send() }
             let menu = block(UIMenu(children: []))
             updates[ObjectIdentifier(interaction)] = menu.children.compactMap { ($0 as? UIAction)?.title }
             return true
@@ -471,18 +471,19 @@ struct UIHostingMenuTestsSuite {
         #expect(await _UIHostingMenuLiveTesting.menuTitles(from: shell) == ["Increment 0"])
         _UIHostingMenuLiveTesting.setActiveInteraction(ordinaryInteraction)
         model.value = 1
-        try await Task.sleep(for: .milliseconds(50))
+        ordinaryInteraction.updateVisibleMenu { $0 }
         #expect(updates.isEmpty)
 
         _UIHostingMenuLiveTesting.setActiveInteraction(hostedInteraction)
         #expect(await _UIHostingMenuLiveTesting.menuTitles(from: shell) == ["Increment 1"])
         model.value = 2
-        #expect(await _waitUntil { updates[ObjectIdentifier(hostedInteraction)] == ["Increment 2"] })
+        #expect(try await changes.wait { updates[ObjectIdentifier(hostedInteraction)] == ["Increment 2"] })
         #expect(updates[ObjectIdentifier(ordinaryInteraction)] == nil)
     }
 
     @Test("A released presenter can be replaced by a new presentation")
     func releasedPresenterCanBeReplaced() async throws {
+        let changes = _MenuUpdateSignal()
         let model = _CounterModel()
         let hostingMenu = UIHostingMenu(rootView: _CounterMenuView(model: model))
         try await hostingMenu.prepare()
@@ -490,6 +491,7 @@ struct UIHostingMenuTestsSuite {
         var interaction: UIContextMenuInteraction? = UIContextMenuInteraction(delegate: _PassiveContextMenuDelegate())
         var updates: [ObjectIdentifier: [String]] = [:]
         _UIHostingMenuLiveTesting.setVisibleMenuSimulation(updateVisibleMenu: { source, block in
+            defer { changes.send() }
             updates[ObjectIdentifier(source)] = block(UIMenu(children: [])).children.compactMap { ($0 as? UIAction)?.title }
             return true
         })
@@ -504,11 +506,12 @@ struct UIHostingMenuTestsSuite {
         _UIHostingMenuLiveTesting.setActiveInteraction(replacement)
         #expect(await _UIHostingMenuLiveTesting.menuTitles(from: shell) == ["Increment 0"])
         model.value = 2
-        #expect(await _waitUntil { updates[ObjectIdentifier(replacement)] == ["Increment 2"] })
+        #expect(try await changes.wait { updates[ObjectIdentifier(replacement)] == ["Increment 2"] })
     }
 
     @Test("Unread observable properties do not change the visible menu")
     func onlySwiftUIReadObservablePropertiesRefreshVisibleMenu() async throws {
+        let changes = _MenuUpdateSignal()
         let model = _TitleOnlyModel()
         let hostingMenu = UIHostingMenu(rootView: _TitleOnlyMenuView(model: model))
         try await hostingMenu.prepare()
@@ -519,6 +522,7 @@ struct UIHostingMenuTestsSuite {
         _UIHostingMenuLiveTesting.setActiveInteraction(interaction)
         _UIHostingMenuLiveTesting.setVisibleMenuSimulation(
             updateVisibleMenu: { _, block in
+                defer { changes.send() }
                 let updated = block(UIMenu(children: []))
                 updatedTitles.append(updated.children.compactMap { ($0 as? UIAction)?.title })
                 return true
@@ -535,14 +539,13 @@ struct UIHostingMenuTestsSuite {
         updatedTitles.removeAll()
 
         model.unread = 1
-        for _ in 0..<5 {
-            await Task.yield()
-        }
+        let unchanged = try #require(hostingMenu.cachedMenu)
+        interaction.updateVisibleMenu { _ in unchanged }
         #expect(updatedTitles.allSatisfy { $0 == ["Title A"] })
 
         model.title = "B"
 
-        let didUpdate = await _waitUntil {
+        let didUpdate = try await changes.wait {
             updatedTitles.contains(["Title B"])
         }
         #expect(didUpdate)
@@ -550,6 +553,7 @@ struct UIHostingMenuTestsSuite {
 
     @Test("Ending presentation stops visible updates and reopening reads latest state")
     func endedPresentationStopsVisibleUpdatesAndReopenReadsLatestState() async throws {
+        let changes = _MenuUpdateSignal()
         let model = _CounterModel()
         let hostingMenu = UIHostingMenu(rootView: _CounterMenuView(model: model))
         try await hostingMenu.prepare()
@@ -560,6 +564,7 @@ struct UIHostingMenuTestsSuite {
         _UIHostingMenuLiveTesting.setActiveInteraction(interaction)
         _UIHostingMenuLiveTesting.setVisibleMenuSimulation(
             updateVisibleMenu: { _, block in
+                defer { changes.send() }
                 let updated = block(UIMenu(children: []))
                 updatedTitles.append(updated.children.compactMap { ($0 as? UIAction)?.title })
                 return true
@@ -576,15 +581,13 @@ struct UIHostingMenuTestsSuite {
         updatedTitles.removeAll()
 
         model.value = 1
-        #expect(await _waitUntil { updatedTitles.contains(["Increment 1"]) })
+        #expect(try await changes.wait { updatedTitles.contains(["Increment 1"]) })
 
         _UIHostingMenuLiveTesting.endInteraction(interaction)
         _UIHostingMenuLiveTesting.endInteraction(interaction)
         updatedTitles.removeAll()
         model.value = 2
-        for _ in 0..<5 {
-            await Task.yield()
-        }
+        interaction.updateVisibleMenu { $0 }
         #expect(updatedTitles.isEmpty)
 
         let reopenInteraction = UIContextMenuInteraction(delegate: _PassiveContextMenuDelegate())
@@ -593,12 +596,13 @@ struct UIHostingMenuTestsSuite {
 
         updatedTitles.removeAll()
         model.value = 3
-        #expect(await _waitUntil { updatedTitles.contains(["Increment 3"]) })
+        #expect(try await changes.wait { updatedTitles.contains(["Increment 3"]) })
         _UIHostingMenuLiveTesting.endInteraction(reopenInteraction)
     }
 
     @Test("Ended pending session does not attach to the next presenter")
     func endedPendingSessionDoesNotAttachToNextPresenter() async throws {
+        let changes = _MenuUpdateSignal()
         let firstModel = _CounterModel()
         let secondModel = _CounterModel()
         let firstMenu = UIHostingMenu(rootView: _CounterMenuView(model: firstModel))
@@ -613,6 +617,7 @@ struct UIHostingMenuTestsSuite {
 
         _UIHostingMenuLiveTesting.setVisibleMenuSimulation(
             updateVisibleMenu: { interaction, block in
+                defer { changes.send() }
                 let updated = block(UIMenu(children: []))
                 let titles = updated.children.compactMap { ($0 as? UIAction)?.title }
                 updatedTitles[ObjectIdentifier(interaction), default: []].append(titles)
@@ -633,16 +638,14 @@ struct UIHostingMenuTestsSuite {
 
         _UIHostingMenuLiveTesting.setActiveInteraction(secondInteraction)
         firstModel.value = 1
-        for _ in 0..<5 {
-            await Task.yield()
-        }
+        firstInteraction.updateVisibleMenu { $0 }
         #expect(updatedTitles.isEmpty)
 
         #expect(await _UIHostingMenuLiveTesting.menuTitles(from: secondShell) == ["Increment 0"])
         updatedTitles.removeAll()
 
         secondModel.value = 2
-        #expect(await _waitUntil {
+        #expect(try await changes.wait {
             updatedTitles[ObjectIdentifier(secondInteraction)]?.contains(["Increment 2"]) == true
         })
         #expect(updatedTitles[ObjectIdentifier(firstInteraction)] == nil)
@@ -650,6 +653,7 @@ struct UIHostingMenuTestsSuite {
 
     @Test("Invoking a menu action refreshes the visible menu snapshot")
     func invokingActionRefreshesVisibleMenuSnapshot() async throws {
+        let changes = _MenuUpdateSignal()
         let model = _CounterModel()
         let hostingMenu = UIHostingMenu(rootView: _CounterMenuView(model: model))
         try await hostingMenu.prepare()
@@ -660,6 +664,7 @@ struct UIHostingMenuTestsSuite {
         _UIHostingMenuLiveTesting.setActiveInteraction(interaction)
         _UIHostingMenuLiveTesting.setVisibleMenuSimulation(
             updateVisibleMenu: { _, block in
+                defer { changes.send() }
                 let updated = block(UIMenu(children: []))
                 updatedTitles = updated.children.compactMap { ($0 as? UIAction)?.title }
                 return true
@@ -675,7 +680,7 @@ struct UIHostingMenuTestsSuite {
 
         #expect(_invokeUIAction(action))
         #expect(model.value == 1)
-        #expect(await _waitUntil { updatedTitles == ["Increment 1"] })
+        #expect(try await changes.wait { updatedTitles == ["Increment 1"] })
     }
 
     @Test("Native menu build failure surfaces a deterministic error")
@@ -773,6 +778,7 @@ struct UIHostingMenuTestsSuite {
 
     @Test("Visible update and reopen both use the same latest state")
     func visibleUpdateAndReopenUseLatestState() async throws {
+        let changes = _MenuUpdateSignal()
         let model = _CounterModel()
         let hostingMenu = UIHostingMenu(rootView: _CounterMenuView(model: model))
         try await hostingMenu.prepare()
@@ -783,6 +789,7 @@ struct UIHostingMenuTestsSuite {
         _UIHostingMenuLiveTesting.setActiveInteraction(interaction)
         _UIHostingMenuLiveTesting.setVisibleMenuSimulation(
             updateVisibleMenu: { _, block in
+                defer { changes.send() }
                 let updated = block(UIMenu(children: []))
                 updatedTitles = updated.children.compactMap { ($0 as? UIAction)?.title }
                 return true
@@ -797,12 +804,13 @@ struct UIHostingMenuTestsSuite {
         let action = try #require(await _UIHostingMenuLiveTesting.firstAction(from: shell))
 
         #expect(_invokeUIAction(action))
-        #expect(await _waitUntil { updatedTitles == ["Increment 1"] })
+        #expect(try await changes.wait { updatedTitles == ["Increment 1"] })
         #expect(await _UIHostingMenuLiveTesting.menuTitles(from: shell) == ["Increment 1"])
     }
 
     @Test("Visible menu update failure still leaves reopen with latest state")
     func visibleMenuUpdateFailureStillLeavesReopenWithLatestState() async throws {
+        let changes = _MenuUpdateSignal()
         let model = _CounterModel()
         let hostingMenu = UIHostingMenu(rootView: _CounterMenuView(model: model))
         try await hostingMenu.prepare()
@@ -813,6 +821,7 @@ struct UIHostingMenuTestsSuite {
         _UIHostingMenuLiveTesting.setActiveInteraction(interaction)
         _UIHostingMenuLiveTesting.setVisibleMenuSimulation(
             updateVisibleMenu: { _, _ in
+                defer { changes.send() }
                 updateCalls += 1
                 return false
             }
@@ -828,12 +837,13 @@ struct UIHostingMenuTestsSuite {
         let previousUpdateCount = updateCalls
         #expect(_invokeUIAction(action))
         #expect(model.value == 1)
-        #expect(await _waitUntil { updateCalls > previousUpdateCount })
+        #expect(try await changes.wait { updateCalls > previousUpdateCount })
         #expect(await _UIHostingMenuLiveTesting.menuTitles(from: shell) == ["Increment 1"])
     }
 
     @Test("Visible refresh promotes the latest fallback snapshot")
     func visibleRefreshPromotesLatestFallbackSnapshot() async throws {
+        let changes = _MenuUpdateSignal()
         let model = _CounterModel()
         let hostingMenu = UIHostingMenu(rootView: _CounterMenuView(model: model))
         try await hostingMenu.prepare()
@@ -843,6 +853,7 @@ struct UIHostingMenuTestsSuite {
         _UIHostingMenuLiveTesting.setActiveInteraction(interaction)
         _UIHostingMenuLiveTesting.setVisibleMenuSimulation(
             updateVisibleMenu: { _, block in
+                defer { changes.send() }
                 _ = block(UIMenu(children: []))
                 return true
             }
@@ -857,7 +868,7 @@ struct UIHostingMenuTestsSuite {
         let action = try #require(await _UIHostingMenuLiveTesting.firstAction(from: shell))
 
         #expect(_invokeUIAction(action))
-        #expect(await _waitUntil {
+        #expect(try await changes.wait {
             hostingMenu.cachedMenu?.children.compactMap { ($0 as? UIAction)?.title } == ["Increment 1"]
         })
         _UIHostingMenuLiveTesting.setForceMenuBuildFailure(true)
@@ -954,6 +965,9 @@ struct UIHostingMenuTestsSuite {
 @Observable
 private final class _CounterModel {
     var value = 0
+    @ObservationIgnored var onDeinit: (@Sendable () -> Void)?
+
+    deinit { onDeinit?() }
 }
 
 @MainActor
@@ -1101,18 +1115,30 @@ private func _invokeUIAction(_ action: UIAction) -> Bool {
     } catch { return false }
 }
 
-@MainActor
-private func _waitUntil(
-    timeout: Int = 100,
-    condition: @MainActor () async -> Bool
-) async -> Bool {
-    for _ in 0..<timeout {
-        if await condition() {
-            return true
+private final class _MenuUpdateSignal: Sendable {
+    private let events = AsyncStream<Void>.makeStream()
+
+    func send() { events.continuation.yield() }
+
+    @MainActor
+    func wait(until condition: @MainActor () -> Bool) async throws -> Bool {
+        try Task.checkCancellation()
+        if condition() { return true }
+        let continuation = events.continuation
+        let deadline = Task {
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            continuation.finish()
         }
-        try? await Task.sleep(nanoseconds: 10_000_000)
+        defer { deadline.cancel() }
+        for await _ in events.stream {
+            try Task.checkCancellation()
+            if condition() { return true }
+        }
+        try Task.checkCancellation()
+        return false
     }
-    return false
+
+    deinit { events.continuation.finish() }
 }
 
 @MainActor

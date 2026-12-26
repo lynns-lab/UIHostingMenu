@@ -17,12 +17,9 @@ permissions:
   contents: read
 
 jobs:
-  discover:
-    name: Check CI scripts and discover installed iOS runtimes
+  test:
+    name: Installed iOS runtimes
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 10
-    outputs:
-      matrix: ${{ steps.runtimes.outputs.matrix }}
     steps:
       - id: checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -39,83 +36,46 @@ jobs:
         run: ruby .github/scripts/resolve-xcode.rb
       - name: Discover installed supported runtimes
         id: runtimes
+        timeout-minutes: 10
         run: python3 .github/scripts/ios-runtime-matrix.py discover
-      - name: Test CI scripts
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: python3 -m unittest discover -s .github/scripts/tests -p 'test_*.py'
-      - name: Check Xcode resolver syntax
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: ruby -c .github/scripts/resolve-xcode.rb
-
-  test:
-    name: iOS ${{ matrix.version }}
-    needs: discover
-    if: ${{ !cancelled() && needs.discover.outputs.matrix != '' }}
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
-    steps:
-      - name: Verify Xcode 27.3 in the public VM
-        if: runner.environment == 'self-hosted'
-        run: xcodebuild -version | grep -Fx 'Xcode 27.3'
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - name: Resolve Xcode
-        if: runner.environment == 'github-hosted'
-        env:
-          XCODE_MAJOR: ${{ inputs.xcode_major }}
-          XCODE_ALLOW_PRERELEASE: ${{ inputs.allow_prerelease }}
-        run: ruby .github/scripts/resolve-xcode.rb
-      - name: Create a Simulator for the runtime
-        env:
-          RUNTIME_ID: ${{ matrix.runtime }}
-        run: python3 .github/scripts/ios-runtime-matrix.py resolve --runtime "$RUNTIME_ID"
-      - name: Start the Simulator
-        run: xcrun simctl boot "$SIMULATOR_UDID"
-      - name: Build package tests
+      - name: Build package tests once
+        id: build
+        if: ${{ !cancelled() && steps.runtimes.outcome == 'success' }}
+        timeout-minutes: 20
         run: |
           set -e -o pipefail
           xcodebuild -version
           xcodebuild build-for-testing \
             -workspace UIHostingMenu.xcworkspace \
             -scheme UIHostingMenuHostedTests \
-            -destination "$DESTINATION" \
+            -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             -enableCodeCoverage NO \
             ARCHS=arm64 \
             | tee "$RUNNER_TEMP/build.log"
-      - name: Run package tests
+      - name: Run package tests on every selected runtime
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          RUNTIME_MATRIX: ${{ steps.runtimes.outputs.matrix }}
         run: |
-          set -e -o pipefail
-          xcrun simctl bootstatus "$SIMULATOR_UDID" -b
-          echo "Testing iOS $RESOLVED_IOS_VERSION on $DESTINATION"
-          xcodebuild test-without-building \
-            -workspace UIHostingMenu.xcworkspace \
-            -scheme UIHostingMenuHostedTests \
-            -destination "$DESTINATION" \
-            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
-            -enableCodeCoverage NO \
-            -parallel-testing-enabled NO \
-            -maximum-concurrent-test-simulator-destinations 1 \
-            -test-timeouts-enabled YES \
-            -default-test-execution-time-allowance 180 \
-            -maximum-test-execution-time-allowance 300 \
-            -resultBundlePath "$RUNNER_TEMP/tests.xcresult" \
-            | tee "$RUNNER_TEMP/tests.log"
+          python3 .github/scripts/ios-runtime-matrix.py run \
+            --workspace UIHostingMenu.xcworkspace \
+            --scheme UIHostingMenuHostedTests \
+            --derived-data "$RUNNER_TEMP/DerivedData" \
+            --artifacts "$RUNNER_TEMP/RuntimeTests"
+      - name: Test CI scripts
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: python3 -m unittest discover -s .github/scripts/tests -p 'test_*.py'
+      - name: Check Xcode resolver syntax
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: ruby -c .github/scripts/resolve-xcode.rb
       - name: Upload test diagnostics
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: tests-${{ inputs.runner }}-iOS-${{ matrix.version }}
+          name: tests-${{ inputs.runner }}
           path: |
             ${{ runner.temp }}/build.log
-            ${{ runner.temp }}/tests.log
-            ${{ runner.temp }}/tests.xcresult
+            ${{ runner.temp }}/RuntimeTests
           retention-days: 7
           if-no-files-found: ignore
-      - name: Delete the test Simulator
-        if: always() && env.SIMULATOR_UDID != ''
-        run: xcrun simctl delete "$SIMULATOR_UDID"

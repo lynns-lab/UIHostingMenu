@@ -139,7 +139,8 @@ def record_failure(context, error, log_path):
     return message
 
 
-def run_runtimes(matrix, workspace, scheme, derived_data, artifacts):
+def run_runtimes(matrix, derived_data, artifacts):
+    manifest, = (Path(derived_data) / "Build" / "Products").glob("*.xctestrun")
     artifacts = Path(artifacts)
     artifacts.mkdir(parents=True, exist_ok=True)
     results = []
@@ -161,8 +162,8 @@ def run_runtimes(matrix, workspace, scheme, derived_data, artifacts):
             result["tests"] = "failed"
             print(f"Testing iOS {runtime['version']} on {device['DESTINATION']}", flush=True)
             run_logged([
-                "xcodebuild", "test-without-building", "-workspace", workspace, "-scheme", scheme,
-                "-destination", device["DESTINATION"], "-derivedDataPath", str(derived_data),
+                "xcodebuild", "test-without-building", "-xctestrun", str(manifest),
+                "-destination", device["DESTINATION"],
                 "-enableCodeCoverage", "NO", "-parallel-testing-enabled", "NO",
                 "-maximum-concurrent-test-simulator-destinations", "1", "-test-timeouts-enabled", "YES",
                 "-default-test-execution-time-allowance", "180", "-maximum-test-execution-time-allowance", "300",
@@ -200,8 +201,6 @@ def main():
     resolve = commands.add_parser("resolve")
     resolve.add_argument("--runtime", required=True)
     run = commands.add_parser("run")
-    run.add_argument("--workspace", required=True)
-    run.add_argument("--scheme", required=True)
     run.add_argument("--derived-data", required=True)
     run.add_argument("--artifacts", required=True)
     args = parser.parse_args()
@@ -210,8 +209,7 @@ def main():
         append_environment(resolve_device(args.runtime))
         return
     if args.command == "run":
-        return run_runtimes(json.loads(os.environ["RUNTIME_MATRIX"]), args.workspace, args.scheme,
-                            args.derived_data, args.artifacts)
+        return run_runtimes(json.loads(os.environ["RUNTIME_MATRIX"]), args.derived_data, args.artifacts)
     runtimes = supported_runtimes(json.loads(simctl("list", "runtimes", "--json"))["runtimes"])
     matrix = test_matrix(runtimes)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:

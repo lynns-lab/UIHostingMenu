@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Discover supported installed iOS runtimes and create test Simulators."""
+"""Discover installed iOS runtimes and run prebuilt tests on compatible Simulators."""
 
 import argparse
 import json
 import os
 import subprocess
+import time
+import traceback
 from pathlib import Path
 
 
@@ -37,8 +39,12 @@ def test_matrix(runtimes):
     ]}
 
 
-def simctl(*arguments):
-    return subprocess.check_output(["xcrun", "simctl", *arguments], text=True)
+def remaining_time(deadline):
+    return None if deadline is None else max(0, deadline - time.monotonic())
+
+
+def simctl(*arguments, deadline=None):
+    return subprocess.check_output(["xcrun", "simctl", *arguments], text=True, timeout=remaining_time(deadline))
 
 
 def append_environment(values):
@@ -47,20 +53,96 @@ def append_environment(values):
             stream.write(f"{name}={value}\n")
 
 
-def resolve_device(runtime_id):
-    runtimes = supported_runtimes(json.loads(simctl("list", "runtimes", "--json"))["runtimes"])
+def resolve_device(runtime_id, *, deadline=None):
+    runtimes = supported_runtimes(json.loads(simctl("list", "runtimes", "--json", deadline=deadline))["runtimes"])
     runtime = next((runtime for runtime in runtimes if runtime["identifier"] == runtime_id), None)
     if runtime is None:
         raise ValueError(f"Requested runtime is unavailable: {runtime_id}")
     device_type = next(device_type for device_type in runtime["supportedDeviceTypes"]
                        if device_type["productFamily"] == "iPhone")
-    udid = simctl("create", "UIHostingMenu CI", device_type["identifier"], runtime_id).strip()
-    append_environment({
+    udid = simctl("create", "UIHostingMenu CI", device_type["identifier"], runtime_id, deadline=deadline).strip()
+    values = {
         "DESTINATION": f"platform=iOS Simulator,id={udid}",
         "RESOLVED_IOS_VERSION": runtime["version"],
         "SIMULATOR_UDID": udid,
-    })
+    }
     print(f"iOS {runtime['version']}: {udid}")
+    return values
+
+
+def run_logged(command, log_path, *, deadline=None):
+    with log_path.open("w") as output:
+        try:
+            subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, text=True,
+                           timeout=remaining_time(deadline), check=True)
+        finally:
+            output.flush()
+            print(log_path.read_text(), end="", flush=True)
+
+
+def record_failure(context, error, log_path):
+    message = f"{context}: {error}"
+    print(f"::error::{message}", flush=True)
+    try:
+        log_path.write_text(traceback.format_exc())
+    except OSError as log_error:
+        message += f"; writing diagnostics failed: {log_error}"
+        print(f"::error::{message}", flush=True)
+    return message
+
+
+def run_runtimes(matrix, workspace, scheme, derived_data, artifacts):
+    artifacts = Path(artifacts)
+    artifacts.mkdir(parents=True, exist_ok=True)
+    results = []
+    for runtime in matrix["include"]:
+        directory = artifacts / f"iOS-{runtime['version']}"
+        result = {**runtime, "tests": "not run", "cleanup": "not needed", "error": None, "cleanup_error": None}
+        device = None
+        deadline = time.monotonic() + 20 * 60
+        stage = "prepare diagnostics"
+        print(f"::group::iOS {runtime['version']}", flush=True)
+        try:
+            directory.mkdir()
+            stage = "create Simulator"
+            device = resolve_device(runtime["runtime"], deadline=deadline)
+            stage = "boot Simulator"
+            run_logged(["xcrun", "simctl", "boot", device["SIMULATOR_UDID"]], directory / "boot.log", deadline=deadline)
+            run_logged(["xcrun", "simctl", "bootstatus", device["SIMULATOR_UDID"], "-b"], directory / "bootstatus.log", deadline=deadline)
+            stage = "run tests"
+            result["tests"] = "failed"
+            print(f"Testing iOS {runtime['version']} on {device['DESTINATION']}", flush=True)
+            run_logged([
+                "xcodebuild", "test-without-building", "-workspace", workspace, "-scheme", scheme,
+                "-destination", device["DESTINATION"], "-derivedDataPath", str(derived_data),
+                "-enableCodeCoverage", "NO", "-parallel-testing-enabled", "NO",
+                "-maximum-concurrent-test-simulator-destinations", "1", "-test-timeouts-enabled", "YES",
+                "-default-test-execution-time-allowance", "180", "-maximum-test-execution-time-allowance", "300",
+                "-resultBundlePath", str(directory / "tests.xcresult"),
+            ], directory / "tests.log", deadline=deadline)
+            result["tests"] = "passed"
+        except Exception as error:
+            result["error"] = record_failure(f"iOS {runtime['version']} {stage}", error, directory / "failure.log")
+        finally:
+            if device is not None:
+                try:
+                    run_logged(["xcrun", "simctl", "delete", device["SIMULATOR_UDID"]], directory / "delete.log",
+                               deadline=time.monotonic() + 60)
+                    result["cleanup"] = "passed"
+                except Exception as error:
+                    result["cleanup"] = "failed"
+                    result["cleanup_error"] = record_failure(f"iOS {runtime['version']} cleanup", error,
+                                                               directory / "cleanup-failure.log")
+            results.append(result)
+            print("::endgroup::", flush=True)
+    (artifacts / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with Path(summary).open("a") as output:
+            output.write("| iOS | Tests | Cleanup | Failure |\n| --- | --- | --- | --- |\n")
+            for result in results:
+                errors = "; ".join(str(error) for error in (result["error"], result["cleanup_error"]) if error)
+                output.write(f"| {result['version']} | {result['tests']} | {result['cleanup']} | {errors} |\n")
+    return int(any(result["error"] or result["cleanup_error"] for result in results))
 
 
 def main():
@@ -69,11 +151,19 @@ def main():
     commands.add_parser("discover")
     resolve = commands.add_parser("resolve")
     resolve.add_argument("--runtime", required=True)
+    run = commands.add_parser("run")
+    run.add_argument("--workspace", required=True)
+    run.add_argument("--scheme", required=True)
+    run.add_argument("--derived-data", required=True)
+    run.add_argument("--artifacts", required=True)
     args = parser.parse_args()
 
     if args.command == "resolve":
-        resolve_device(args.runtime)
+        append_environment(resolve_device(args.runtime))
         return
+    if args.command == "run":
+        return run_runtimes(json.loads(os.environ["RUNTIME_MATRIX"]), args.workspace, args.scheme,
+                            args.derived_data, args.artifacts)
     runtimes = supported_runtimes(json.loads(simctl("list", "runtimes", "--json"))["runtimes"])
     matrix = test_matrix(runtimes)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
@@ -83,4 +173,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

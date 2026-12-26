@@ -6,7 +6,7 @@
 - Required local validation: run the hosted suite on the latest available iOS 18.x, 26.x, and 27.x runtimes. Run it on affected older minor runtimes when changing native runtime integration.
 - CI runs Xcode 27.3 in the disposable public VM. Select `github-image` in **Run workflow** to use the latest Xcode 27 on the GitHub-hosted image and test its installed runtimes.
 - CI tests the newest available runtime in each supported iOS major version on the selected image. The minimum version is iOS 18.4. CI uses installed runtimes only.
-- Each CI job creates an iPhone supported by the selected runtime and deletes it afterward. If the build or tests fail, CI keeps the logs and any result bundle for seven days.
+- CI builds arm64 Simulator test products once, then runs every selected runtime sequentially in one job. Each runtime gets a compatible iPhone, its own result bundle, and cleanup. A runtime failure does not stop the remaining runtimes. Each runtime retains a 20-minute setup/test budget, with separate cleanup time. If the build or tests fail, CI keeps the logs and result bundles for seven days.
 - Local example commands, replacing the OS version and device name with an installed destination:
   - `xcodebuild test -workspace UIHostingMenu.xcworkspace -scheme UIHostingMenuHostedTests -destination 'platform=iOS Simulator,name=iPhone 16,OS=18.6' -enableCodeCoverage NO -parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1`
   - `xcodebuild test -workspace UIHostingMenu.xcworkspace -scheme UIHostingMenuHostedTests -destination 'platform=iOS Simulator,name=iPhone 17,OS=26.5' -enableCodeCoverage NO -parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1`

@@ -1,9 +1,13 @@
 import importlib.util
+import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 
@@ -80,7 +84,8 @@ class RuntimeMatrixTests(unittest.TestCase):
                     patch.object(matrix, "simctl", side_effect=[
                         json.dumps({"runtimes": [installed]}), "fresh-udid\n"
                     ]) as simctl:
-                matrix.resolve_device(installed["identifier"])
+                with patch("sys.argv", ["ios-runtime-matrix.py", "resolve", "--runtime", installed["identifier"]]):
+                    matrix.main()
             values = dict(line.split("=", 1) for line in environment.read_text().splitlines())
         self.assertEqual(simctl.call_args_list[-1].args,
                          ("create", "UIHostingMenu CI", "phone", installed["identifier"]))
@@ -96,7 +101,108 @@ class RuntimeMatrixTests(unittest.TestCase):
         })) as simctl:
             with self.assertRaisesRegex(ValueError, "Requested runtime is unavailable"):
                 matrix.resolve_device("com.apple.CoreSimulator.SimRuntime.iOS-27-2")
-        simctl.assert_called_once_with("list", "runtimes", "--json")
+        simctl.assert_called_once_with("list", "runtimes", "--json", deadline=None)
+
+
+class RuntimeExecutionTests(unittest.TestCase):
+    def run_pipeline(self, resolve=None, command=None):
+        selected = {"include": [{"runtime": version, "version": version} for version in ("18.6", "26.5", "27.3")]}
+
+        def device(runtime_id, **_):
+            return {"DESTINATION": f"platform=iOS Simulator,id={runtime_id}",
+                    "SIMULATOR_UDID": runtime_id, "RESOLVED_IOS_VERSION": runtime_id}
+
+        with tempfile.TemporaryDirectory() as directory:
+            artifacts = Path(directory) / "artifacts"
+            summary = Path(directory) / "summary"
+            output = io.StringIO()
+            with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}), redirect_stdout(output), \
+                    patch.object(matrix, "resolve_device", side_effect=resolve or device), \
+                    patch.object(matrix, "run_logged", side_effect=command) as commands:
+                status = matrix.run_runtimes(selected, "Menu.xcworkspace", "HostedTests", "shared-products", artifacts)
+            results = json.loads((artifacts / "results.json").read_text())
+            logs = {str(path.relative_to(artifacts)): path.read_text() for path in artifacts.rglob("*.log")}
+            return status, results, [call.args[0] for call in commands.call_args_list], output.getvalue(), summary.read_text(), logs
+
+    def test_every_runtime_reuses_the_same_prebuilt_products(self):
+        status, results, commands, _, summary, _ = self.run_pipeline()
+        self.assertEqual(status, 0)
+        self.assertEqual([result["tests"] for result in results], ["passed"] * 3)
+        self.assertEqual([result["cleanup"] for result in results], ["passed"] * 3)
+        tests = [command for command in commands if command[0] == "xcodebuild"]
+        self.assertEqual(len(tests), 3)
+        self.assertTrue(all(command[1] == "test-without-building" for command in tests))
+        self.assertTrue(all(command[command.index("-derivedDataPath") + 1] == "shared-products" for command in tests))
+        for version in ("18.6", "26.5", "27.3"):
+            self.assertIn(["xcrun", "simctl", "delete", version], commands)
+            self.assertIn(f"| {version} | passed | passed |", summary)
+
+    def test_failed_tests_are_logged_and_later_runtimes_still_run(self):
+        def execute(command, *_args, **_kwargs):
+            if command[0] == "xcodebuild" and "platform=iOS Simulator,id=18.6" in command:
+                raise subprocess.CalledProcessError(65, command)
+
+        status, results, commands, output, summary, logs = self.run_pipeline(command=execute)
+        self.assertEqual(status, 1)
+        self.assertEqual([result["tests"] for result in results], ["failed", "passed", "passed"])
+        self.assertIn("iOS 18.6 run tests", output)
+        self.assertIn("Testing iOS 27.3", output)
+        self.assertIn("65", logs["iOS-18.6/failure.log"])
+        self.assertIn("| 18.6 | failed | passed |", summary)
+        self.assertEqual(len([command for command in commands if command[:3] == ["xcrun", "simctl", "delete"]]), 3)
+
+    def test_unavailable_runtime_does_not_skip_other_runtimes(self):
+        def resolve(runtime_id, **_):
+            if runtime_id == "18.6":
+                raise ValueError("Requested runtime is unavailable")
+            return {"DESTINATION": f"platform=iOS Simulator,id={runtime_id}", "SIMULATOR_UDID": runtime_id}
+
+        status, results, commands, _, _, logs = self.run_pipeline(resolve=resolve)
+        self.assertEqual(status, 1)
+        self.assertEqual([result["tests"] for result in results], ["not run", "passed", "passed"])
+        self.assertEqual(results[0]["cleanup"], "not needed")
+        self.assertIn("unavailable", logs["iOS-18.6/failure.log"])
+        self.assertEqual(len([command for command in commands if command[0] == "xcodebuild"]), 2)
+
+    def test_timeout_and_cleanup_failure_are_both_reported_and_later_runtimes_run(self):
+        def execute(command, *_args, **_kwargs):
+            if command[0] == "xcodebuild" and "platform=iOS Simulator,id=18.6" in command:
+                raise subprocess.TimeoutExpired(command, 1200)
+            if command == ["xcrun", "simctl", "delete", "18.6"]:
+                raise subprocess.CalledProcessError(1, command)
+
+        status, results, _, _, summary, logs = self.run_pipeline(command=execute)
+        self.assertEqual(status, 1)
+        self.assertEqual([result["tests"] for result in results], ["failed", "passed", "passed"])
+        self.assertEqual(results[0]["cleanup"], "failed")
+        self.assertIn("timed out", results[0]["error"])
+        self.assertIsNotNone(results[0]["cleanup_error"])
+        self.assertIn("| 27.3 | passed | passed |", summary)
+        self.assertIn("TimeoutExpired", logs["iOS-18.6/failure.log"])
+        self.assertIn("CalledProcessError", logs["iOS-18.6/cleanup-failure.log"])
+
+    def test_cleanup_failure_preserves_successful_test_result(self):
+        def execute(command, *_args, **_kwargs):
+            if command == ["xcrun", "simctl", "delete", "18.6"]:
+                raise subprocess.CalledProcessError(1, command)
+
+        status, results, _, _, _, _ = self.run_pipeline(command=execute)
+        self.assertEqual(status, 1)
+        self.assertEqual([result["tests"] for result in results], ["passed"] * 3)
+        self.assertIsNone(results[0]["error"])
+        self.assertEqual(results[0]["cleanup"], "failed")
+        self.assertEqual([result["cleanup"] for result in results[1:]], ["passed", "passed"])
+
+    def test_process_failure_retains_stdout_and_stderr_in_diagnostics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "command.log"
+            output = io.StringIO()
+            with redirect_stdout(output), self.assertRaises(subprocess.CalledProcessError) as failure:
+                matrix.run_logged([sys.executable, "-c", "import sys; print('stdout'); print('stderr', file=sys.stderr); sys.exit(7)"], log)
+            self.assertEqual(failure.exception.returncode, 7)
+            self.assertIn("stdout", log.read_text())
+            self.assertIn("stderr", log.read_text())
+            self.assertEqual(output.getvalue(), log.read_text())
 
 
 if __name__ == "__main__":

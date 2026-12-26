@@ -204,6 +204,39 @@ class RuntimeExecutionTests(unittest.TestCase):
             self.assertIn("stderr", log.read_text())
             self.assertEqual(output.getvalue(), log.read_text())
 
+    def test_cleanup_runs_even_when_the_diagnostic_file_cannot_be_written(self):
+        command = ["xcrun", "simctl", "delete", "device"]
+        output = io.StringIO()
+        with redirect_stdout(output), \
+                patch.object(matrix.subprocess, "run", return_value=subprocess.CompletedProcess(command, 0, b"Deleted\n")) as run, \
+                patch.object(Path, "write_bytes", side_effect=OSError("No space left on device")):
+            matrix.run_logged(command, Path("delete.log"))
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], command)
+        self.assertIn("Deleted", output.getvalue())
+        self.assertIn("No space left on device", output.getvalue())
+
+    def test_invalid_utf8_does_not_fail_a_successful_command_or_change_its_raw_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "command.log"
+            output = io.StringIO()
+            with redirect_stdout(output):
+                matrix.run_logged([sys.executable, "-c", "import os; os.write(1, bytes([255]))"], log)
+            self.assertEqual(log.read_bytes(), b"\xff")
+            self.assertEqual(output.getvalue(), "\ufffd")
+
+    def test_truncated_utf8_in_a_timeout_does_not_override_the_original_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "command.log"
+            output = io.StringIO()
+            timeout = subprocess.TimeoutExpired(["xcodebuild"], 1200, output=b"\xe3")
+            with redirect_stdout(output), patch.object(matrix.subprocess, "run", side_effect=timeout), \
+                    self.assertRaises(subprocess.TimeoutExpired) as failure:
+                matrix.run_logged(["xcodebuild"], log)
+            self.assertIs(failure.exception, timeout)
+            self.assertEqual(log.read_bytes(), b"\xe3")
+            self.assertEqual(output.getvalue(), "\ufffd")
+
 
 if __name__ == "__main__":
     unittest.main()

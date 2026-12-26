@@ -71,13 +71,20 @@ def resolve_device(runtime_id, *, deadline=None):
 
 
 def run_logged(command, log_path, *, deadline=None):
-    with log_path.open("w") as output:
+    output = b""
+    try:
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                timeout=remaining_time(deadline), check=True)
+        output = result.stdout
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        output = error.output or b""
+        raise
+    finally:
+        print(output.decode("utf-8", errors="replace"), end="", flush=True)
         try:
-            subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, text=True,
-                           timeout=remaining_time(deadline), check=True)
-        finally:
-            output.flush()
-            print(log_path.read_text(), end="", flush=True)
+            log_path.write_bytes(output)
+        except OSError as error:
+            print(f"::warning::Could not save {log_path}: {error}; command output is in the job log.", flush=True)
 
 
 def record_failure(context, error, log_path):

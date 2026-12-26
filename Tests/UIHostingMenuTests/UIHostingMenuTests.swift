@@ -136,7 +136,7 @@ struct UIHostingMenuTestsSuite {
         }
         #expect(observedModel != nil)
         shell = nil
-        #expect(try await changes.wait { observedModel == nil })
+        try #require(try await changes.wait { observedModel == nil })
     }
 
     @Test("Fresh hidden host materializes a menu without run loop pumping or presenter interaction")
@@ -356,7 +356,7 @@ struct UIHostingMenuTestsSuite {
         let didUpdate = try await changes.wait {
             updatedTitles.contains(["Increment 4"])
         }
-        #expect(didUpdate)
+        try #require(didUpdate)
     }
 
     @Test("Sequential visible UIHostingMenu sessions do not leak updates")
@@ -395,7 +395,7 @@ struct UIHostingMenuTestsSuite {
         updatedTitles.removeAll()
 
         firstModel.value = 1
-        #expect(try await changes.wait {
+        try #require(try await changes.wait {
             updatedTitles[ObjectIdentifier(firstInteraction)]?.contains(["Increment 1"]) == true
         })
         #expect(updatedTitles[ObjectIdentifier(secondInteraction)] == nil)
@@ -412,7 +412,7 @@ struct UIHostingMenuTestsSuite {
         updatedTitles.removeAll()
 
         secondModel.value = 2
-        #expect(try await changes.wait {
+        try #require(try await changes.wait {
             updatedTitles[ObjectIdentifier(secondInteraction)]?.contains(["Increment 2"]) == true
         })
         #expect(updatedTitles[ObjectIdentifier(firstInteraction)] == nil)
@@ -442,7 +442,7 @@ struct UIHostingMenuTestsSuite {
         #expect(await _UIHostingMenuLiveTesting.menuTitles(from: shell) == ["Increment 0"])
         _UIHostingMenuLiveTesting.setActiveInteraction(ordinaryInteraction)
         model.value = 1
-        #expect(try await changes.wait { updates[ObjectIdentifier(hostedInteraction)] == ["Increment 1"] })
+        try #require(try await changes.wait { updates[ObjectIdentifier(hostedInteraction)] == ["Increment 1"] })
         #expect(updates[ObjectIdentifier(ordinaryInteraction)] == nil)
     }
 
@@ -477,7 +477,7 @@ struct UIHostingMenuTestsSuite {
         _UIHostingMenuLiveTesting.setActiveInteraction(hostedInteraction)
         #expect(await _UIHostingMenuLiveTesting.menuTitles(from: shell) == ["Increment 1"])
         model.value = 2
-        #expect(try await changes.wait { updates[ObjectIdentifier(hostedInteraction)] == ["Increment 2"] })
+        try #require(try await changes.wait { updates[ObjectIdentifier(hostedInteraction)] == ["Increment 2"] })
         #expect(updates[ObjectIdentifier(ordinaryInteraction)] == nil)
     }
 
@@ -506,7 +506,7 @@ struct UIHostingMenuTestsSuite {
         _UIHostingMenuLiveTesting.setActiveInteraction(replacement)
         #expect(await _UIHostingMenuLiveTesting.menuTitles(from: shell) == ["Increment 0"])
         model.value = 2
-        #expect(try await changes.wait { updates[ObjectIdentifier(replacement)] == ["Increment 2"] })
+        try #require(try await changes.wait { updates[ObjectIdentifier(replacement)] == ["Increment 2"] })
     }
 
     @Test("Unread observable properties do not change the visible menu")
@@ -539,8 +539,8 @@ struct UIHostingMenuTestsSuite {
         updatedTitles.removeAll()
 
         model.unread = 1
-        let unchanged = try #require(hostingMenu.cachedMenu)
-        interaction.updateVisibleMenu { _ in unchanged }
+        let unchanged = try hostingMenu.menu()
+        #expect(await _UIHostingMenuLiveTesting.menuTitles(from: unchanged) == ["Title A"])
         #expect(updatedTitles.allSatisfy { $0 == ["Title A"] })
 
         model.title = "B"
@@ -548,7 +548,7 @@ struct UIHostingMenuTestsSuite {
         let didUpdate = try await changes.wait {
             updatedTitles.contains(["Title B"])
         }
-        #expect(didUpdate)
+        try #require(didUpdate)
     }
 
     @Test("Ending presentation stops visible updates and reopening reads latest state")
@@ -581,7 +581,7 @@ struct UIHostingMenuTestsSuite {
         updatedTitles.removeAll()
 
         model.value = 1
-        #expect(try await changes.wait { updatedTitles.contains(["Increment 1"]) })
+        try #require(try await changes.wait { updatedTitles.contains(["Increment 1"]) })
 
         _UIHostingMenuLiveTesting.endInteraction(interaction)
         _UIHostingMenuLiveTesting.endInteraction(interaction)
@@ -596,7 +596,7 @@ struct UIHostingMenuTestsSuite {
 
         updatedTitles.removeAll()
         model.value = 3
-        #expect(try await changes.wait { updatedTitles.contains(["Increment 3"]) })
+        try #require(try await changes.wait { updatedTitles.contains(["Increment 3"]) })
         _UIHostingMenuLiveTesting.endInteraction(reopenInteraction)
     }
 
@@ -639,13 +639,14 @@ struct UIHostingMenuTestsSuite {
         _UIHostingMenuLiveTesting.setActiveInteraction(secondInteraction)
         firstModel.value = 1
         firstInteraction.updateVisibleMenu { $0 }
+        secondInteraction.updateVisibleMenu { $0 }
         #expect(updatedTitles.isEmpty)
 
         #expect(await _UIHostingMenuLiveTesting.menuTitles(from: secondShell) == ["Increment 0"])
         updatedTitles.removeAll()
 
         secondModel.value = 2
-        #expect(try await changes.wait {
+        try #require(try await changes.wait {
             updatedTitles[ObjectIdentifier(secondInteraction)]?.contains(["Increment 2"]) == true
         })
         #expect(updatedTitles[ObjectIdentifier(firstInteraction)] == nil)
@@ -680,7 +681,7 @@ struct UIHostingMenuTestsSuite {
 
         #expect(_invokeUIAction(action))
         #expect(model.value == 1)
-        #expect(try await changes.wait { updatedTitles == ["Increment 1"] })
+        try #require(try await changes.wait { updatedTitles == ["Increment 1"] })
     }
 
     @Test("Native menu build failure surfaces a deterministic error")
@@ -804,7 +805,7 @@ struct UIHostingMenuTestsSuite {
         let action = try #require(await _UIHostingMenuLiveTesting.firstAction(from: shell))
 
         #expect(_invokeUIAction(action))
-        #expect(try await changes.wait { updatedTitles == ["Increment 1"] })
+        try #require(try await changes.wait { updatedTitles == ["Increment 1"] })
         #expect(await _UIHostingMenuLiveTesting.menuTitles(from: shell) == ["Increment 1"])
     }
 
@@ -837,7 +838,7 @@ struct UIHostingMenuTestsSuite {
         let previousUpdateCount = updateCalls
         #expect(_invokeUIAction(action))
         #expect(model.value == 1)
-        #expect(try await changes.wait { updateCalls > previousUpdateCount })
+        try #require(try await changes.wait { updateCalls > previousUpdateCount })
         #expect(await _UIHostingMenuLiveTesting.menuTitles(from: shell) == ["Increment 1"])
     }
 
@@ -868,7 +869,7 @@ struct UIHostingMenuTestsSuite {
         let action = try #require(await _UIHostingMenuLiveTesting.firstAction(from: shell))
 
         #expect(_invokeUIAction(action))
-        #expect(try await changes.wait {
+        try #require(try await changes.wait {
             hostingMenu.cachedMenu?.children.compactMap { ($0 as? UIAction)?.title } == ["Increment 1"]
         })
         _UIHostingMenuLiveTesting.setForceMenuBuildFailure(true)
